@@ -1,6 +1,7 @@
 //! Native host for reproin-core: inventory a real output tree and apply a
 //! plan's ops with before-images so a failed apply rolls back.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,33 @@ fn walk(dir: &Path, rel: &str, v: &mut Vfs) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Root-relative paths of files currently below any `Unknown/` folder under `root`.
+pub fn unknown_files(root: &Path) -> io::Result<BTreeSet<String>> {
+    fn go(dir: &Path, rel: &str, in_unk: bool, out: &mut BTreeSet<String>) -> io::Result<()> {
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if rel.is_empty() && name == UNDO_DIR {
+                continue;
+            }
+            let r = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if e.file_type()?.is_dir() {
+                go(&e.path(), &r, in_unk || name == "Unknown", out)?;
+            } else if in_unk && fs::metadata(e.path()).is_ok_and(|m| m.is_file()) {
+                out.insert(r);
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeSet::new();
+    go(&fs::canonicalize(root)?, "", false, &mut out)?;
+    Ok(out)
 }
 
 fn read_header(p: &Path) -> io::Result<Vec<u8>> {

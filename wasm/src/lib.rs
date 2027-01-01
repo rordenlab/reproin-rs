@@ -44,8 +44,8 @@ impl Planner {
     }
 
     /// Plan the post-pass. `options`: {strict, keepDerivatives, minVolumes,
-    /// shiftDates}. Returns JSON {ops, log, failures, roots, fatal}; write ops
-    /// carry UTF-8 `text`.
+    /// shiftDates, subject, session}. Returns JSON {ops, log, failures, roots,
+    /// fatal}; write ops carry UTF-8 `text`.
     pub fn plan(&mut self, options: &str) -> Result<String, JsError> {
         let o: Value = serde_json::from_str(options)?;
         let d = Options::default();
@@ -54,6 +54,9 @@ impl Planner {
             keep_derivatives: o["keepDerivatives"].as_bool().unwrap_or(d.keep_derivatives),
             min_volumes: o["minVolumes"].as_i64().unwrap_or(d.min_volumes),
             shift_dates: o["shiftDates"].as_bool().unwrap_or(d.shift_dates),
+            subject: o["subject"].as_str().map(String::from),
+            session: o["session"].as_str().map(String::from),
+            earlier_unknown: None,
         };
         let tree = self
             .0

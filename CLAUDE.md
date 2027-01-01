@@ -2,7 +2,7 @@
 
 Rust port of dcm2niix `tools/reproinx.py` (ReproIn post-pass). Hosts: `cli/` (`reproinx`,
 drop-in CLI), `core/` (planner, used by BIDSvue), `wasm/` + `js/` (`@niivue/reproin`, used by
-webapps). Read README.md (design, gates, contract, D1–D10) and PROGRESS.md (milestones,
+webapps). Read README.md (design, gates, contract, D1–D11) and PROGRESS.md (milestones,
 blockers) first. `plan-rust.md` and `audit*.md` are gitignored local notes; anything durable
 belongs here, in README or PROGRESS.
 
@@ -20,7 +20,7 @@ belongs here, in README or PROGRESS.
   `tests/synth/cases_<area>.py`; build the raw `-f %H` tree under `root` with `synth.py`
   helpers (`nii`, `js`, `text`, `series`, `prov`).
 - Run one: `python3 -I tests/synth/run.py .golden/reproinx.py target/release/reproinx -k name`.
-- Currently 244 cases; divergences: D2 ×2, D3, D9.
+- Currently 250 cases; divergences: D2 ×2, D3, D9, D11 ×5.
 
 ## Golden data
 - Local only, in `.golden/` (gitignored). Built by `tests/golden/make_refs.sh [name]` from

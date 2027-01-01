@@ -519,3 +519,45 @@ def _(r):
     u(r, 2, "nan", None, raw='{"BidsGuess": ["anat", "_T1w"], "SeriesNumber": 2, "StudyInstanceUID": "1.2.840.99", "EchoTime": NaN}')
     u(r, 3, "nansn", None, raw='{"BidsGuess": ["anat", "_T2w"], "SeriesNumber": NaN, "StudyInstanceUID": "1.2.840.99"}')
     prov(r, [row(2, "nan"), row(0, "nansn")])
+
+
+# --- explicit subject/session labels (D11) ----------------------------------
+
+@case("rescue_explicit_both", divergence="D11 explicit labels", pos=("anon01", "visit01"))
+def _(r):
+    u(r, 5, "Head", ["anat", "_T1w"])
+    prov(r, [row(5, "Head", pid="TEST123", date="20240102", time="120000")])
+
+
+@case("rescue_explicit_subject_only", divergence="D11 explicit labels", pos=("anon01",))
+def _(r):
+    u(r, 5, "Head", ["anat", "_T1w"])
+    prov(r, [row(5, "Head", pid="TEST123", date="20240102", time="120000")])
+
+
+@case("rescue_explicit_session_only", divergence="D11 explicit labels", pos=("", "visit01"))
+def _(r):
+    u(r, 5, "Head", ["anat", "_T1w"])
+    prov(r, [row(5, "Head", pid="TEST123", date="20240102", time="120000")])
+
+
+@case("rescue_explicit_sanitised_and_collision", divergence="D11 explicit labels", pos=("Anon_01-a b", "vis_01-x y"))
+def _(r):
+    d = r / "sub-Anon01ab" / "ses-vis01xy" / "anat"
+    series(d, "sub-Anon01ab_ses-vis01xy_T1w", {"SeriesNumber": 1})
+    u(r, 5, "Head", ["anat", "_T1w"])
+    prov(r, [row(1, "anat-T1w", pid="TEST123", stem="sub-Anon01ab/ses-vis01xy/anat/sub-Anon01ab_ses-vis01xy_T1w"),
+             row(5, "Head", pid="TEST123", date="20240102", time="120000")])
+
+
+@case("rescue_explicit_physio", divergence="D11 explicit labels", pos=("anon01", "visit01"))
+def _(r):
+    u(r, 5, "rest_task-rest_run-1", ["func", "_bold"], dims=BOLD)
+    physio(r, "6_rest_task-rest_run-1")
+    prov(r, [row(5, "rest_task-rest_run-1", pid="TEST123", date="20240102", time="120000")])
+
+
+@case("rescue_explicit_empty_matches_none", pos=("", ""))
+def _(r):
+    u(r, 5, "Head", ["anat", "_T1w"])
+    prov(r, [row(5, "Head", pid="TEST123", date="20240102", time="120000")])

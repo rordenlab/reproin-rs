@@ -148,6 +148,8 @@ fn parse(argv: &[String]) -> Result<Args, ExitCode> {
             a.pos[4..].join(" ")
         )));
     }
+    a.opts.subject = a.pos.get(2).cloned();
+    a.opts.session = a.pos.get(3).cloned();
     Ok(a)
 }
 
@@ -333,7 +335,19 @@ impl Drop for TempDir {
 
 fn run(a: &Args, conv: &Convert, indir: &Path, outdir: &Path) -> ExitCode {
     let mut rc = 0;
+    let mut opts = a.opts.clone();
+    let has_labels = opts.subject.as_deref().is_some_and(|s| !s.is_empty())
+        || opts.session.as_deref().is_some_and(|s| !s.is_empty());
     if !a.no_convert {
+        if has_labels {
+            opts.earlier_unknown = match reproinx::unknown_files(outdir) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("reproinx: cannot read {}: {e}", outdir.display());
+                    return ExitCode::from(1);
+                }
+            };
+        }
         match run_dcm2niix(conv, indir, outdir) {
             Ok(r) => rc = r,
             Err(e) => {
@@ -349,7 +363,7 @@ fn run(a: &Args, conv: &Convert, indir: &Path, outdir: &Path) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let p = plan(tree, &a.opts);
+    let p = plan(tree, &opts);
     for l in &p.report.log {
         eprintln!("{l}");
     }

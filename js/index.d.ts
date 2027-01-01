@@ -4,6 +4,8 @@ export interface Options {
   keepDerivatives?: boolean
   minVolumes?: number
   shiftDates?: boolean
+  subject?: string
+  session?: string
   /** Name of the virtual output root (default "output"). */
   rootName?: string
 }
@@ -31,8 +33,6 @@ export function plan(tree: Tree, options?: Options, dirs?: Iterable<string>): Pr
 export function apply(tree: Tree, ops: Op[], options?: ApplyOptions): Promise<{ files: Tree; dirs: Set<string> }>
 export function postPass(tree: Tree, options?: Options & ApplyOptions): Promise<PlanResult & { files: Tree; dirs: Set<string> }>
 export interface ConvertOptions extends Options, ApplyOptions {
-  subject?: string
-  session?: string
   anonymize?: boolean
   onLog?: (text: string, stream: 'stdout' | 'stderr') => void
   /** dcm2niix convert(); default: the bundled published @niivue/dcm2niix 1.4.20261029. */

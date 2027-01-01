@@ -291,3 +291,69 @@ fn drop_volumes_never_writes_through_a_planted_temp() {
     assert_eq!(fs::read(d.join("a.nii")).unwrap().len(), 352 + 6);
     fs::remove_dir_all(d).unwrap();
 }
+
+/// Second conversion with explicit labels into a shared output folder must not
+/// relabel an earlier participant's leftover in `OUT/Unknown/`, even when the
+/// new conversion writes under `OUT/<study>/`.
+#[cfg(unix)]
+#[test]
+fn explicit_labels_ignore_earlier_unknown_across_roots() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tmp("shared_out");
+    let (in_b, out, fake) = (d.join("in_b"), d.join("out"), d.join("fake-dcm2niix"));
+    fs::create_dir_all(&in_b).unwrap();
+    fs::create_dir_all(out.join("Unknown")).unwrap();
+    fs::write(
+        out.join(".reproin_provenance.tsv"),
+        "StudyInstanceUID\tSeriesNumber\tPatientID\tStudyDate\tStudyTime\n\
+         2.25.1\t2\tPATA\t20240101\t\n",
+    )
+    .unwrap();
+    fs::write(
+        out.join("Unknown/2_OldT2.json"),
+        r#"{"StudyInstanceUID":"2.25.1","SeriesNumber":2,"ProtocolName":"OldT2","BidsGuess":["anat","_T2w"]}"#,
+    )
+    .unwrap();
+    fs::write(out.join("Unknown/2_OldT2.nii"), b"").unwrap();
+    fs::write(
+        &fake,
+        "#!/bin/sh\n\
+         if [ \"$1\" = -h ]; then echo '%H'; exit 0; fi\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = -o ]; then out=\"$2\"; shift 2; else shift; fi\n\
+         done\n\
+         mkdir -p \"$out/Study/Unknown\"\n\
+         printf 'StudyInstanceUID\\tSeriesNumber\\tPatientID\\tStudyDate\\tStudyTime\\n2.25.2\\t5\\tPATB\\t20240102\\t120000\\n' > \"$out/Study/.reproin_provenance.tsv\"\n\
+         printf '{\"StudyInstanceUID\":\"2.25.2\",\"SeriesNumber\":5,\"ProtocolName\":\"Head\",\"BidsGuess\":[\"anat\",\"_T1w\"]}' > \"$out/Study/Unknown/5_Head.json\"\n\
+         : > \"$out/Study/Unknown/5_Head.nii\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let r = bin()
+        .env("DCM2NIIX", &fake)
+        .arg(&in_b)
+        .arg(&out)
+        .args(["anonB", "new"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        r.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(
+        out.join("Unknown/2_OldT2.nii").is_file(),
+        "A's leftover must stay"
+    );
+    assert!(
+        !out.join("sub-anonB").exists(),
+        "A must not be moved to OUT/sub-anonB"
+    );
+    assert!(
+        out.join("Study/sub-anonB/ses-new/anat/sub-anonB_ses-new_T1w.nii")
+            .is_file()
+    );
+    fs::remove_dir_all(d).unwrap();
+}
