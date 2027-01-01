@@ -2,6 +2,8 @@
 //! tree (port of dcm2niix `tools/reproinx.py` @ 428fabe9). No filesystem or
 //! process access: hosts supply an inventory and replay the returned ops.
 
+use std::collections::BTreeSet;
+
 pub mod json;
 pub mod nifti;
 mod passes;
@@ -10,13 +12,18 @@ pub mod vfs;
 
 pub use vfs::{Data, Op, Vfs};
 
-/// Post-pass options (reproinx.py flags).
+/// Post-pass options (reproinx.py flags + explicit subject/session labels).
 #[derive(Debug, Clone)]
 pub struct Options {
     pub strict: bool,
     pub keep_derivatives: bool,
     pub min_volumes: i64,
     pub shift_dates: bool,
+    pub subject: Option<String>,
+    pub session: Option<String>,
+    /// Root-relative `/`-separated paths below `Unknown/` present before this conversion
+    /// (`None` when the host does not know, e.g. `--no-convert`).
+    pub earlier_unknown: Option<BTreeSet<String>>,
 }
 
 impl Default for Options {
@@ -26,6 +33,9 @@ impl Default for Options {
             keep_derivatives: false,
             min_volumes: tables::DEFAULT_MIN_VOLUMES,
             shift_dates: false,
+            subject: None,
+            session: None,
+            earlier_unknown: None,
         }
     }
 }
@@ -117,6 +127,7 @@ pub fn plan(mut tree: Vfs, opts: &Options) -> Plan {
         fs: &mut tree,
         opts,
         report: &mut report,
+        collapsed_from: String::new(),
     };
     if let Err(e) = passes::post_process(&mut cx) {
         report.fatal = Some(e.to_string());

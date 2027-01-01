@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { apply, load, plan, postPass, zip } from '../index.js'
+import { apply, convertToBids, load, plan, postPass, zip } from '../index.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const repo = path.resolve(here, '../..')
@@ -39,7 +39,7 @@ async function writeTree(root, files, dirs) {
   }
 }
 
-function options(flags) {
+function options(flags, pos = []) {
   const f = flags.split(/\s+/).filter(Boolean)
   let minVolumes
   f.forEach((x, i) => {
@@ -47,24 +47,27 @@ function options(flags) {
     else if (x.startsWith('--min-volumes=')) minVolumes = Number(x.split('=')[1])
     else if (/^-N\d+$/.test(x)) minVolumes = Number(x.slice(2))
   })
-  return {
+  const o = {
     strict: f.includes('--strict'),
     keepDerivatives: f.includes('--keep-derivatives'),
     shiftDates: f.includes('--shift-dates'),
     minVolumes,
     rootName: 'out',
   }
+  if (pos.length > 0) o.subject = pos[0]
+  if (pos.length > 1) o.session = pos[1]
+  return o
 }
 
-async function jsMatchesCli(src, flags) {
+async function jsMatchesCli(src, flags, pos = []) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'reproin-js-'))
   try {
     const a = path.join(tmp, 'cli/out')
     const b = path.join(tmp, 'js/out')
     fs.cpSync(src, a, { recursive: true })
-    spawnSync(cli, ['--no-convert', ...flags.split(/\s+/).filter(Boolean), a, a])
+    spawnSync(cli, ['--no-convert', ...flags.split(/\s+/).filter(Boolean), a, a, ...pos])
     const { files, dirs } = readTree(src)
-    const p = await plan(files, options(flags), dirs)
+    const p = await plan(files, options(flags, pos), dirs)
     const out = await apply(files, p.ops, { dirs })
     await writeTree(b, out.files, out.dirs)
     fs.mkdirSync(b, { recursive: true })
@@ -81,7 +84,9 @@ test('synthetic cases: JS host == native CLI', async () => {
     execFileSync('python3', ['-I', path.join(repo, 'tests/synth/run.py'), '--emit', dir])
     const bad = []
     for (const name of fs.readdirSync(dir).sort()) {
-      const diff = await jsMatchesCli(path.join(dir, name, 'out'), fs.readFileSync(path.join(dir, name, 'flags'), 'utf8'))
+      const posPath = path.join(dir, name, 'pos')
+      const pos = fs.existsSync(posPath) ? JSON.parse(fs.readFileSync(posPath, 'utf8')) : []
+      const diff = await jsMatchesCli(path.join(dir, name, 'out'), fs.readFileSync(path.join(dir, name, 'flags'), 'utf8'), pos)
       if (diff) bad.push(`${name}:\n${diff}`)
     }
     assert.deepEqual(bad, [])
@@ -115,6 +120,39 @@ test('postPass on an all-Unknown tree reports, does not throw', async () => {
   const r = await postPass(new Map([['Unknown/1_x.json', new Blob(['{}'])]]))
   assert.equal(r.fatal, null)
   assert.ok(r.log.some((l) => l.includes('no sub-*')))
+})
+
+test('synthetic convertToBids honours explicit subject and session for Unknown/ rescue (issue #1)', async () => {
+  const file = (relativePath, content) =>
+    Object.assign(new File([content], relativePath.split('/').pop()), { relativePath })
+  const makeFiles = () => [
+    file(
+      '.reproin_provenance.tsv',
+      'StudyInstanceUID\tSeriesNumber\tPatientID\tStudyDate\tStudyTime\n2.25.123\t5\tTEST123\t20240102\t120000\n',
+    ),
+    file(
+      'Unknown/5_Head.json',
+      JSON.stringify({
+        StudyInstanceUID: '2.25.123',
+        SeriesNumber: 5,
+        ProtocolName: 'Head',
+        BidsGuess: ['anat', '_T1w'],
+      }),
+    ),
+    file('Unknown/5_Head.nii', new Uint8Array(0)),
+  ]
+
+  for (const [opts, sub, ses] of [
+    [{ subject: 'anon01', session: 'visit01' }, 'sub-anon01', 'ses-visit01'],
+    [{ subject: 'anon01' }, 'sub-anon01', 'ses-20240102T120000'],
+    [{ session: 'visit01' }, 'sub-test123', 'ses-visit01'],
+  ]) {
+    const r = await convertToBids([], { ...opts, convert: async () => ({ files: makeFiles(), exitCode: 0, log: [] }) })
+    assert.deepEqual(r.failures, [])
+    assert.ok(r.files.has(`${sub}/${ses}/anat/${sub}_${ses}_T1w.nii`))
+    assert.match(await r.files.get('participants.tsv').text(), new RegExp(`^${sub}\\t`, 'm'))
+    assert.match(await r.files.get(`${sub}/${ses}/${sub}_${ses}_scans.tsv`).text(), new RegExp(`^anat/${sub}_${ses}_T1w\\.nii\\t`, 'm'))
+  }
 })
 
 test('apply honours an aborted signal and leaves the input tree intact', async () => {

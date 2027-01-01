@@ -9,6 +9,7 @@ use super::*;
 use crate::tables::PROVENANCE_TSV;
 
 re!(TS_SESSION_RE, r"^ses-[0-9]{8}T[0-9]{6}$");
+re!(DATE_SESSION_RE, r"^ses-[0-9]{8}$");
 
 const REF_YEAR: i64 = 1925;
 
@@ -366,13 +367,22 @@ fn shift_dates(cx: &mut Cx, root: &str) -> Res<usize> {
         }
         shifted += 1;
     }
+    let given_ses = cx
+        .opts
+        .session
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("ses-{}", rescue::sanitize_explicit_label(s)));
     for sub in &subjects {
         let leaky: Vec<String> = cx
             .fs
             .glob(sub, "ses-*")
             .iter()
             .map(|p| name(p).to_string())
-            .filter(|n| TS_SESSION_RE.is_match(n))
+            .filter(|n| {
+                TS_SESSION_RE.is_match(n)
+                    || (given_ses.as_deref().is_some_and(|g| g != n) && DATE_SESSION_RE.is_match(n))
+            })
             .collect();
         if !leaky.is_empty() {
             cx.log(format!(
@@ -479,5 +489,29 @@ mod tests {
         assert!(parse_iso("2026-05-12T12:00:00+99:99").is_none());
         assert!(parse_iso("n/a").is_none());
         assert_eq!(civil_from_days(days_from_civil(2024, 2, 29)), (2024, 2, 29));
+    }
+
+    #[test]
+    fn shift_dates_warns_for_date_marker_session() {
+        let warns = |ses: &str| {
+            let mut v = Vfs::new(vec!["out".into()]);
+            let j = br#"{"AcquisitionDateTime":"2024-01-02T12:00:00"}"#;
+            v.add_file(
+                "sub-anon01/ses-20240102/anat/sub-anon01_ses-20240102_T1w.json",
+                j.len() as u64,
+                crate::Data::Full(j.to_vec()),
+            );
+            let o = Options {
+                shift_dates: true,
+                session: Some(ses.into()),
+                ..Default::default()
+            };
+            crate::plan(v, &o)
+                .report
+                .log
+                .iter()
+                .any(|l| l.contains("WARNING") && l.contains("ses-20240102"))
+        };
+        assert!(warns("DATE") && warns("{date}") && warns("visit01") && !warns("20240102"));
     }
 }

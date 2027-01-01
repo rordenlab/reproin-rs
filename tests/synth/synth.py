@@ -4,19 +4,20 @@ oracle and another with reproinx (Rust) and requires identical results."""
 import gzip, json, struct
 from pathlib import Path
 
-CASES = []  # (name, flags, builder, divergence)
+CASES = []  # (name, flags, builder, divergence, pos)
 
 PROV_COLS = ["StudyInstanceUID", "SeriesNumber", "ProtocolName", "SeriesDescription",
              "StudyDescription", "OutputStem", "PatientAge", "PatientSex",
              "StudyDate", "StudyTime", "PatientID"]
 
 
-def case(name, flags="", divergence=None):
+def case(name, flags="", divergence=None, pos=()):
     """Register `builder(root: Path)` as a differential case. `divergence`
     names a README "Differences from reproinx.py" entry: the case must then
-    DIFFER from the oracle (so a fix on either side is noticed)."""
+    DIFFER from the oracle (so a fix on either side is noticed). `pos`
+    supplies optional trailing positional arguments (subject, session)."""
     def deco(fn):
-        CASES.append((name, flags, fn, divergence))
+        CASES.append((name, flags, fn, divergence, tuple(pos)))
         return fn
     return deco
 

@@ -14,11 +14,80 @@ re!(
     r"^[0-9]+_(?P<proto>.+)_recording-(?P<label>[A-Za-z0-9]+)_physio$"
 );
 re!(LEADING_SN_RE, r"^[0-9]+_(.+)$");
+re!(SES_DIR_RE, r"[/\\]ses-([A-Za-z0-9]+)[/\\]");
 
 /// `int(digits):02d` without overflow.
 fn pad2(digits: &str) -> String {
     let d = digits.trim_start_matches('0');
     format!("{:0>2}", if d.is_empty() { "0" } else { d })
+}
+
+/// Match dcm2niix `-bi` / `-bv` under `-f %H`: keep ASCII alphanumerics
+/// (case preserved, `sub-`/`ses-` not stripped), capped at 123 chars (`kReproinStr - 5`).
+pub(super) fn sanitize_explicit_label(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(123)
+        .collect()
+}
+
+/// Given labels belong to the series this conversion wrote: not to stems that
+/// had any file in `Unknown/` before (adjusted if root collapse shortened the
+/// path) and, if the host does not know these, not to a tree with more than
+/// one PatientID across its provenance tables.
+fn labels_not_for(cx: &Cx, stem: &str) -> bool {
+    let given = |o: &Option<String>| o.as_deref().is_some_and(|s| !s.is_empty());
+    if !given(&cx.opts.subject) && !given(&cx.opts.session) {
+        return false;
+    }
+    if let Some(earlier) = &cx.opts.earlier_unknown {
+        let before = format!("{}{stem}", cx.collapsed_from);
+        return earlier
+            .iter()
+            .any(|p| p.strip_prefix(&before).is_some_and(|r| r.starts_with('.')));
+    }
+    let ids: BTreeSet<String> = cx
+        .fs
+        .rglob("", PROVENANCE_TSV)
+        .into_iter()
+        .flat_map(|p| load_provenance(cx.fs, parent(&p)))
+        .filter(|r| r.get("StudyInstanceUID") != "StudyInstanceUID")
+        .map(|r| r.get("PatientID").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    ids.len() > 1
+}
+
+fn explicit_subject(cx: &Cx) -> Option<String> {
+    cx.opts
+        .subject
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(sanitize_explicit_label)
+}
+
+/// Session for a rescued series when one was given: the one dcm2niix used for
+/// the named series of this study if it is unique, else the given label (may be empty).
+fn explicit_session(cx: &Cx, rows: &[Row], row: &Row) -> Option<String> {
+    let raw = cx.opts.session.as_deref().filter(|s| !s.is_empty())?;
+    let suid = row.get("StudyInstanceUID");
+    if !suid.is_empty() {
+        let mut seen = BTreeSet::new();
+        for r in rows {
+            if r.get("StudyInstanceUID") == suid
+                && let Some(m) = SES_DIR_RE.captures(r.get("OutputStem"))
+            {
+                seen.insert(m.get(1).unwrap().as_str());
+            }
+        }
+        if seen.len() == 1 {
+            return Some(seen.into_iter().next().unwrap().to_string());
+        }
+    }
+    Some(match raw {
+        "{date}" | "DATE" => sanitize_explicit_label(row.get("StudyDate")),
+        s => sanitize_explicit_label(s),
+    })
 }
 
 /// `_maybe_collapse_nonreproin_root`.
@@ -57,6 +126,7 @@ pub fn maybe_collapse_nonreproin_root(cx: &mut Cx, out_root: &str) -> Res<bool> 
     for d in &chain {
         let _ = fs.rmdir(d);
     }
+    cx.collapsed_from = format!("{study_root}/");
     Ok(true)
 }
 
@@ -162,6 +232,7 @@ pub fn rescue_unknown_dir(cx: &mut Cx, root: &str) -> Res<usize> {
             _ => {}
         }
     }
+    let explicit_subj = explicit_subject(cx);
     let mut derived_moved = 0;
     let mut cands: Vec<Candidate> = Vec::new();
     for jp in cx.fs.glob(&unknown, "*.json") {
@@ -194,6 +265,9 @@ pub fn rescue_unknown_dir(cx: &mut Cx, root: &str) -> Res<usize> {
         if dl.is_empty() || !is_datatype(&dl) || !BIDS_ENTITY_SUFFIX_RE.is_match(&es) {
             continue;
         }
+        if labels_not_for(cx, &join(&unknown, &src_stem)) {
+            continue;
+        }
         let fields = [
             py_str(data.get("ProtocolName")),
             py_str(data.get("SeriesDescription")),
@@ -215,11 +289,14 @@ pub fn rescue_unknown_dir(cx: &mut Cx, root: &str) -> Res<usize> {
             continue;
         };
         let row = &rows[ri];
-        let subj = heudiconv_subject_token(row.get("PatientID"));
-        let mut sess = study_session.get(&suid).cloned().unwrap_or_default();
-        if sess.is_empty() {
-            sess = session_token_from_studydatetime(row.get("StudyDate"), row.get("StudyTime"));
-        }
+        let subj = explicit_subj
+            .clone()
+            .unwrap_or_else(|| heudiconv_subject_token(row.get("PatientID")));
+        let sess = explicit_session(cx, &rows, row)
+            .or_else(|| study_session.get(&suid).cloned())
+            .unwrap_or_else(|| {
+                session_token_from_studydatetime(row.get("StudyDate"), row.get("StudyTime"))
+            });
         if subj.is_empty() || sess.is_empty() {
             continue;
         }
@@ -342,23 +419,29 @@ fn rescue_unknown_physio(cx: &mut Cx, unknown: &str, root: &str, rows: &[Row]) -
     if stems.is_empty() {
         return Ok(0);
     }
-    let mut proto_subjects: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let explicit_subj = explicit_subject(cx);
+    let mut proto_subjects: HashMap<String, BTreeSet<(String, Option<String>)>> = HashMap::new();
     for r in rows {
         let stem = r.get("OutputStem").replace('\\', "/");
         let base = name(&stem);
         let Some(m) = LEADING_SN_RE.captures(base) else {
             continue;
         };
-        let subj = heudiconv_subject_token(r.get("PatientID"));
-        if !subj.is_empty() {
-            proto_subjects
-                .entry(m[1].to_string())
-                .or_default()
-                .insert(subj);
+        let pid_tok = heudiconv_subject_token(r.get("PatientID"));
+        if pid_tok.is_empty() {
+            continue;
         }
+        let ses = explicit_session(cx, rows, r);
+        proto_subjects
+            .entry(m[1].to_string())
+            .or_default()
+            .insert((pid_tok, ses));
     }
     let mut moved = 0;
     for stem in stems {
+        if labels_not_for(cx, &join(unknown, &stem)) {
+            continue;
+        }
         let Some(m) = PHYSIO_STEM_RE.captures(&stem) else {
             continue;
         };
@@ -366,7 +449,15 @@ fn rescue_unknown_physio(cx: &mut Cx, unknown: &str, root: &str, rows: &[Row]) -
         let Some(subs) = proto_subjects.get(&m["proto"]).filter(|s| s.len() == 1) else {
             continue;
         };
-        let scope = join(root, &format!("sub-{}", subs.iter().next().unwrap()));
+        let (pid_tok, ses) = subs.iter().next().unwrap();
+        let subj = explicit_subj.as_deref().unwrap_or(pid_tok.as_str());
+        if subj.is_empty() || ses.as_deref() == Some("") {
+            continue;
+        }
+        let mut scope = join(root, &format!("sub-{subj}"));
+        if let Some(s) = ses {
+            scope = join(&scope, &format!("ses-{s}"));
+        }
         if !cx.fs.is_dir(&scope) {
             continue;
         }
@@ -395,4 +486,372 @@ fn rescue_unknown_physio(cx: &mut Cx, unknown: &str, root: &str, rows: &[Row]) -
         }
     }
     Ok(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_explicit_label;
+    use crate::{Data, Op, Options, Vfs, plan};
+    use std::collections::BTreeSet;
+
+    const PROV_HDR: &str = "StudyInstanceUID\tSeriesNumber\tProtocolName\tOutputStem\tPatientID\tStudyDate\tStudyTime\n";
+    const HEAD_JSON: &[u8] = br#"{"StudyInstanceUID":"2.25.123","SeriesNumber":5,"ProtocolName":"Head","BidsGuess":["anat","_T1w"]}"#;
+
+    fn plan_with(files: &[(&str, &[u8])], opts: &Options) -> Vec<Op> {
+        let mut v = Vfs::new(vec!["out".into()]);
+        for &(p, b) in files {
+            if p.ends_with(".nii") {
+                v.add_file(p, 0, Data::Header(Vec::new()));
+            } else {
+                v.add_file(p, b.len() as u64, Data::Full(b.to_vec()));
+            }
+        }
+        plan(v, opts).ops
+    }
+
+    fn dest(ops: &[Op], from: &str) -> Option<String> {
+        ops.iter().find_map(|op| match op {
+            Op::Rename { from: f, to } if f == from => Some(to.clone()),
+            _ => None,
+        })
+    }
+
+    fn opts(sub: &str, ses: &str, earlier: Option<&[&str]>) -> Options {
+        Options {
+            subject: Some(sub.into()),
+            session: Some(ses.into()),
+            earlier_unknown: earlier
+                .map(|e| e.iter().map(|&s| s.to_string()).collect::<BTreeSet<_>>()),
+            ..Default::default()
+        }
+    }
+
+    fn run(files: &[(&str, &[u8])], sub: &str, ses: &str, from: &str) -> Option<String> {
+        dest(&plan_with(files, &opts(sub, ses, None)), from)
+    }
+
+    #[test]
+    fn sanitize_explicit_label_matches_dcm2niix() {
+        assert_eq!(sanitize_explicit_label("Anon_01-a b"), "Anon01ab");
+        assert_eq!(sanitize_explicit_label("sub-anon01"), "subanon01");
+        assert_eq!(sanitize_explicit_label("ses-visit01"), "sesvisit01");
+        assert_eq!(sanitize_explicit_label("../escape"), "escape");
+        assert_eq!(sanitize_explicit_label("---"), "");
+        let long = format!("{}XYZ123456789{}", "a".repeat(120), "b".repeat(68));
+        assert_eq!(
+            sanitize_explicit_label(&long),
+            format!("{}XYZ", "a".repeat(120))
+        );
+    }
+
+    #[test]
+    fn explicit_labels_edge_cases() {
+        let prov =
+            format!("{PROV_HDR}2.25.123\t5\tHead\tUnknown/5_Head\tTEST123\t20240102\t120000\n");
+        let base = [
+            (".reproin_provenance.tsv", prov.as_bytes()),
+            ("Unknown/5_Head.json", HEAD_JSON),
+            ("Unknown/5_Head.nii", b""),
+        ];
+        for tok in ["DATE", "{date}"] {
+            assert_eq!(
+                run(&base, "anon01", tok, "Unknown/5_Head.nii").as_deref(),
+                Some("sub-anon01/ses-20240102/anat/sub-anon01_ses-20240102_T1w.nii")
+            );
+        }
+        assert_eq!(run(&base, "---", "visit01", "Unknown/5_Head.nii"), None);
+        assert_eq!(
+            run(&base, "../../etc", "../s1", "Unknown/5_Head.nii").as_deref(),
+            Some("sub-etc/ses-s1/anat/sub-etc_ses-s1_T1w.nii")
+        );
+    }
+
+    #[test]
+    fn explicit_labels_physio_scoping_and_ambiguity() {
+        // Physio with subject + session ignores a matching BOLD in ses-old
+        let prov = format!(
+            "{PROV_HDR}2.25.1\t5\trest_task-rest_run-1\tUnknown/5_rest_task-rest_run-1\tTEST123\t20240102\t120000\n"
+        );
+        let bold = br#"{"StudyInstanceUID":"2.25.1","SeriesNumber":5,"ProtocolName":"rest_task-rest_run-1","BidsGuess":["func","_bold"]}"#;
+        let p_src = "Unknown/6_rest_task-rest_run-1_recording-cardiac_physio.json";
+        assert_eq!(
+            run(
+                &[
+                    (".reproin_provenance.tsv", prov.as_bytes()),
+                    ("Unknown/5_rest_task-rest_run-1.json", bold),
+                    ("Unknown/5_rest_task-rest_run-1.nii", b""),
+                    (p_src, b"{}"),
+                    (
+                        "sub-anon01/ses-old/func/sub-anon01_ses-old_task-rest_run-01_bold.json",
+                        b"{}"
+                    ),
+                    (
+                        "sub-anon01/ses-old/func/sub-anon01_ses-old_task-rest_run-01_bold.nii",
+                        b""
+                    ),
+                ],
+                "anon01",
+                "visit01",
+                p_src,
+            )
+            .as_deref(),
+            Some(
+                "sub-anon01/ses-visit01/func/sub-anon01_ses-visit01_task-rest_run-01_recording-cardiac_physio.json"
+            )
+        );
+
+        // Two PatientIDs sharing a protocol, and -ba y (no PatientID): physio stays in Unknown/
+        let p2 = "Unknown/6_rest_task-rest_recording-cardiac_physio.json";
+        let prov = format!(
+            "{PROV_HDR}2.25.1\t5\trest_task-rest\tUnknown/5_rest_task-rest\tPAT1\t20240102\t120000\n\
+             2.25.2\t15\trest_task-rest\tUnknown/15_rest_task-rest\tPAT2\t20240102\t120000\n"
+        );
+        let s1 = br#"{"StudyInstanceUID":"2.25.1","SeriesNumber":5,"ProtocolName":"rest_task-rest","BidsGuess":["func","_bold"]}"#;
+        assert_eq!(
+            run(
+                &[
+                    (".reproin_provenance.tsv", prov.as_bytes()),
+                    ("Unknown/5_rest_task-rest.json", s1),
+                    ("Unknown/5_rest_task-rest.nii", b""),
+                    (p2, b"{}"),
+                ],
+                "anon01",
+                "visit01",
+                p2,
+            ),
+            None
+        );
+        let prov_ba_y = b"StudyInstanceUID\tSeriesNumber\tProtocolName\tSeriesDescription\tStudyDescription\tOutputStem\n\
+                          2.25.1\t5\trest_task-rest\t\t\tUnknown/5_rest_task-rest\n";
+        assert_eq!(
+            run(
+                &[
+                    (".reproin_provenance.tsv", prov_ba_y),
+                    (
+                        "sub-anon01/ses-visit01/func/sub-anon01_ses-visit01_task-rest_bold.nii",
+                        b""
+                    ),
+                    (p2, b"{}"),
+                ],
+                "anon01",
+                "visit01",
+                p2,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_labels_session_inheritance_and_collision() {
+        let t2 = br#"{"StudyInstanceUID":"2.25.123","SeriesNumber":5,"ProtocolName":"Head","BidsGuess":["anat","_T2w"]}"#;
+        for (proto, ses_out) in [
+            ("anat-T1w_ses-pre", "pre"),
+            ("anat-T1w_ses-DATE", "20240102"),
+            ("anat-T1w_ses-{date}", "20240102"),
+            ("anat-T1w_ses-pre-01", "pre01"),
+        ] {
+            let stem = format!("sub-anon01/ses-{ses_out}/anat/sub-anon01_ses-{ses_out}_T1w");
+            let prov = format!(
+                "{PROV_HDR}2.25.123\t1\t{proto}\t{stem}\tTEST123\t20240102\t120000\n\
+                 2.25.123\t5\tHead\tUnknown/5_Head\tTEST123\t20240102\t120000\n"
+            );
+            assert_eq!(
+                run(
+                    &[
+                        (".reproin_provenance.tsv", prov.as_bytes()),
+                        (&format!("{stem}.json"), b"{}"),
+                        (&format!("{stem}.nii"), b""),
+                        ("Unknown/5_Head.json", t2),
+                        ("Unknown/5_Head.nii", b""),
+                    ],
+                    "anon01",
+                    "visit01",
+                    "Unknown/5_Head.nii",
+                )
+                .as_deref(),
+                Some(
+                    format!("sub-anon01/ses-{ses_out}/anat/sub-anon01_ses-{ses_out}_T2w.nii")
+                        .as_str()
+                )
+            );
+        }
+        // All-Unknown with session-first protocol name uses explicit visit01 (incl. WASM repeated header)
+        let prov = format!(
+            "{PROV_HDR}2.25.123\t2\tses-pre_task-x_bold\tUnknown/2_ses-pre_task-x_bold\tTEST123\t20240102\t120000\n\
+             {PROV_HDR}2.25.123\t5\tHead\tUnknown/5_Head\tTEST123\t20240102\t120000\n"
+        );
+        assert_eq!(
+            run(
+                &[
+                    (".reproin_provenance.tsv", prov.as_bytes()),
+                    ("Unknown/5_Head.json", t2),
+                    ("Unknown/5_Head.nii", b""),
+                ],
+                "anon01",
+                "visit01",
+                "Unknown/5_Head.nii",
+            )
+            .as_deref(),
+            Some("sub-anon01/ses-visit01/anat/sub-anon01_ses-visit01_T2w.nii")
+        );
+        // Study with named series in two sessions uses explicit visit01
+        let prov = format!(
+            "{PROV_HDR}2.25.123\t1\tanat-T1w_ses-a\tsub-anon01/ses-a/anat/sub-anon01_ses-a_T1w\tTEST123\t20240102\t120000\n\
+             2.25.123\t2\tanat-T1w_ses-b\tsub-anon01/ses-b/anat/sub-anon01_ses-b_T1w\tTEST123\t20240102\t120000\n\
+             2.25.123\t5\tHead\tUnknown/5_Head\tTEST123\t20240102\t120000\n"
+        );
+        assert_eq!(
+            run(
+                &[
+                    (".reproin_provenance.tsv", prov.as_bytes()),
+                    ("Unknown/5_Head.json", t2),
+                    ("Unknown/5_Head.nii", b""),
+                ],
+                "anon01",
+                "visit01",
+                "Unknown/5_Head.nii",
+            )
+            .as_deref(),
+            Some("sub-anon01/ses-visit01/anat/sub-anon01_ses-visit01_T2w.nii")
+        );
+        // Collision with existing series in target folder gets run-01
+        let prov =
+            format!("{PROV_HDR}2.25.123\t5\tHead\tUnknown/5_Head\tTEST123\t20240102\t120000\n");
+        assert_eq!(
+            run(
+                &[
+                    (".reproin_provenance.tsv", prov.as_bytes()),
+                    ("Unknown/5_Head.json", HEAD_JSON),
+                    ("Unknown/5_Head.nii", b""),
+                    (
+                        "sub-Anon01ab/ses-vis01xy/anat/sub-Anon01ab_ses-vis01xy_T1w.json",
+                        b"{}"
+                    ),
+                    (
+                        "sub-Anon01ab/ses-vis01xy/anat/sub-Anon01ab_ses-vis01xy_T1w.nii",
+                        b""
+                    ),
+                ],
+                "Anon_01-a b",
+                "vis_01-x y",
+                "Unknown/5_Head.nii",
+            )
+            .as_deref(),
+            Some("sub-Anon01ab/ses-vis01xy/anat/sub-Anon01ab_ses-vis01xy_run-01_T1w.nii")
+        );
+    }
+
+    #[test]
+    fn explicit_labels_earlier_unknown_and_multi_table() {
+        let old_t2 = br#"{"StudyInstanceUID":"2.25.1","SeriesNumber":2,"ProtocolName":"OldT2","BidsGuess":["anat","_T2w"]}"#;
+        let prov = format!(
+            "{PROV_HDR}2.25.1\t2\tOldT2\tUnknown/2_OldT2\tPATA\t20240101\t\n\
+             2.25.1\t3\trest_task-rest\tUnknown/3_rest_task-rest\tPATA\t20240101\t100000\n\
+             2.25.123\t5\tHead\tUnknown/5_Head\tPATB\t20240102\t120000\n"
+        );
+        let files = [
+            (".reproin_provenance.tsv", prov.as_bytes()),
+            ("Unknown/2_OldT2.json", old_t2),
+            ("Unknown/2_OldT2.nii", b""),
+            (
+                "Unknown/4_rest_task-rest_recording-cardiac_physio.json",
+                b"{}",
+            ),
+            (
+                "sub-anonB/ses-new/func/sub-anonB_ses-new_task-rest_bold.nii",
+                b"",
+            ),
+            ("Unknown/5_Head.json", HEAD_JSON),
+            ("Unknown/5_Head.nii", b""),
+        ];
+        // A's leftover image & physio skipped while B is rescued; same stem in another folder does NOT block B
+        let ops = plan_with(
+            &files,
+            &opts(
+                "anonB",
+                "new",
+                Some(&[
+                    "Unknown/2_OldT2.json",
+                    "Unknown/4_rest_task-rest_recording-cardiac_physio.json",
+                    "Study/Unknown/5_Head.json",
+                ]),
+            ),
+        );
+        assert_eq!(dest(&ops, "Unknown/2_OldT2.nii"), None);
+        assert_eq!(
+            dest(
+                &ops,
+                "Unknown/4_rest_task-rest_recording-cardiac_physio.json"
+            ),
+            None
+        );
+        assert_eq!(
+            dest(&ops, "Unknown/5_Head.nii").as_deref(),
+            Some("sub-anonB/ses-new/anat/sub-anonB_ses-new_T1w.nii")
+        );
+
+        // Companion-only earlier entry (Unknown/5_Head.nii) blocks the whole stem
+        let ops = plan_with(&files, &opts("anonB", "new", Some(&["Unknown/5_Head.nii"])));
+        assert_eq!(dest(&ops, "Unknown/5_Head.nii"), None);
+
+        // Root collapse shortens Study/Unknown/* -> Unknown/*; earlier file still skipped
+        let prov_c = format!(
+            "{PROV_HDR}2.25.123\t2\tOldT2\tUnknown/2_OldT2\tTEST123\t20240102\t120000\n\
+             2.25.123\t5\tHead\tUnknown/5_Head\tTEST123\t20240102\t120000\n"
+        );
+        let old_t2_c = br#"{"StudyInstanceUID":"2.25.123","SeriesNumber":2,"ProtocolName":"OldT2","BidsGuess":["anat","_T2w"]}"#;
+        let ops = plan_with(
+            &[
+                ("Study/.reproin_provenance.tsv", prov_c.as_bytes()),
+                ("Study/Unknown/2_OldT2.json", old_t2_c),
+                ("Study/Unknown/2_OldT2.nii", b""),
+                ("Study/Unknown/5_Head.json", HEAD_JSON),
+                ("Study/Unknown/5_Head.nii", b""),
+            ],
+            &opts("anonB", "new", Some(&["Study/Unknown/2_OldT2.nii"])),
+        );
+        assert_eq!(dest(&ops, "Unknown/2_OldT2.nii"), None);
+        assert_eq!(
+            dest(&ops, "Unknown/5_Head.nii").as_deref(),
+            Some("sub-anonB/ses-new/anat/sub-anonB_ses-new_T1w.nii")
+        );
+
+        // earlier_unknown == None: two PatientIDs in one table, across two tables, or PAT-1 vs PAT1
+        assert_eq!(run(&files, "anonB", "new", "Unknown/5_Head.nii"), None);
+        let pa = format!("{PROV_HDR}2.25.1\t2\tOldT2\tUnknown/2_OldT2\tPATA\t20240101\t100000\n");
+        let pb = format!("{PROV_HDR}2.25.123\t5\tHead\tUnknown/5_Head\tPATB\t20240102\t120000\n");
+        assert_eq!(
+            run(
+                &[
+                    ("A/.reproin_provenance.tsv", pa.as_bytes()),
+                    ("A/Unknown/2_OldT2.json", old_t2),
+                    ("A/Unknown/2_OldT2.nii", b""),
+                    ("B/.reproin_provenance.tsv", pb.as_bytes()),
+                    ("B/Unknown/5_Head.json", HEAD_JSON),
+                    ("B/Unknown/5_Head.nii", b""),
+                ],
+                "anonB",
+                "new",
+                "B/Unknown/5_Head.nii",
+            ),
+            None
+        );
+        let pdash = format!(
+            "{PROV_HDR}2.25.1\t2\tOldT2\tUnknown/2_OldT2\tPAT-1\t20240101\t100000\n\
+             2.25.123\t5\tHead\tUnknown/5_Head\tPAT1\t20240102\t120000\n"
+        );
+        assert_eq!(
+            run(
+                &[
+                    (".reproin_provenance.tsv", pdash.as_bytes()),
+                    ("Unknown/5_Head.json", HEAD_JSON),
+                    ("Unknown/5_Head.nii", b""),
+                ],
+                "anonB",
+                "new",
+                "Unknown/5_Head.nii",
+            ),
+            None
+        );
+    }
 }

@@ -2,7 +2,7 @@
 """Differential runner: every case in cases_*.py is post-processed by the
 pinned reproinx.py oracle and by reproinx (Rust); outputs and exit codes must
 match under tests/golden/compare.py. Usage: run.py ORACLE BIN [-k substr]."""
-import importlib.util, shutil, subprocess, sys, tempfile
+import importlib.util, json, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -21,20 +21,22 @@ def main(argv):
     for p in sorted(HERE.glob("cases_*.py")):
         load(p.stem, p)
     if argv and argv[0] == "--emit":
-        # Write every case's input tree to DIR/<name>/out plus DIR/<name>/flags.
-        for name, flags, build, _ in synth.CASES:
+        # Write every case's input tree to DIR/<name>/out plus DIR/<name>/flags (and pos).
+        for name, flags, build, _, pos in synth.CASES:
             d = Path(argv[1]) / name
             shutil.rmtree(d, ignore_errors=True)
             (d / "out").mkdir(parents=True)
             build(d / "out")
             (d / "flags").write_text(flags)
+            if pos:
+                (d / "pos").write_text(json.dumps(list(pos)))
         return 0
     oracle, binary = argv[0], argv[1]
     sel = argv[argv.index("-k") + 1] if "-k" in argv else ""
     compare = load("compare", HERE.parent / "golden" / "compare.py")
     failed = []
     n = 0
-    for name, flags, build, divergence in synth.CASES:
+    for name, flags, build, divergence, pos in synth.CASES:
         if sel not in name:
             continue
         n += 1
@@ -47,9 +49,9 @@ def main(argv):
             shutil.copytree(src, a, symlinks=True)
             shutil.copytree(src, b, symlinks=True)
             fl = flags.split()
-            ra = subprocess.run([sys.executable, "-I", oracle, "--no-convert", *fl, str(a), str(a)],
+            ra = subprocess.run([sys.executable, "-I", oracle, "--no-convert", *fl, str(a), str(a), *pos],
                                 capture_output=True, text=True)
-            rb = subprocess.run([binary, "--no-convert", *fl, str(b), str(b)], capture_output=True, text=True)
+            rb = subprocess.run([binary, "--no-convert", *fl, str(b), str(b), *pos], capture_output=True, text=True)
             import io, contextlib
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):

@@ -28,6 +28,7 @@ pub struct Cx<'a> {
     pub fs: &'a mut Vfs,
     pub opts: &'a Options,
     pub report: &'a mut Report,
+    pub collapsed_from: String,
 }
 
 impl Cx<'_> {

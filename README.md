@@ -148,6 +148,19 @@ differing from the oracle.
   and an uncompressed body shorter than its volumes. A truncated `.nii.gz` is
   only discovered while streaming, so it aborts the run with a rollback; Python
   skips that image.
+- **D11. Explicit subject/session in `Unknown/` rescue.** When `subject` or
+  `session` is supplied (CLI positional arguments or JS/core options),
+  `Unknown/` rescue uses those labels (sanitised to match dcm2niix `-bi`/`-bv`
+  under `-f %H`) instead of `PatientID` and `StudyDate`/`StudyTime`. With a
+  given session, rescued series join the session dcm2niix used for the study's
+  other series; if there is none or more than one, they use the given one. If
+  nothing is left of the subject after cleaning, or of the session when the
+  study has no session of its own, the series stays in `Unknown/`; it never
+  falls back to `PatientID` or the study date. Stranded-physio recovery looks
+  for its BOLD run under the given subject, and only in that session when one
+  is given. The labels are only used for series written by this conversion;
+  with `--no-convert` they are not used if the provenance names more than one
+  `PatientID`. The pinned `reproinx.py` still ignores the labels here.
 
 ## License
 
